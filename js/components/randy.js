@@ -1,0 +1,1943 @@
+// ============================================
+// Randy — Wake-Word Activated Voice Assistant
+// ============================================
+// Persistent floating widget in the app shell.
+// Separate from the voice-widget.js chat mic feature.
+
+import { SYSTEM_PROMPT, loadSheetData, callClaudeStream, warmSheetData } from '../utils/ai.js';
+import { parseActions, executeAction } from '../utils/ai-actions.js';
+import { CONFIG } from '../config.js';
+import { getCurrentUser } from '../auth.js';
+import { appendRow, updateRow, readSheetAsObjects } from '../sheets.js';
+import { isVoiceModeActive } from './voice-widget.js';
+import { openOppModal } from '../views/admin-opportunities.js';
+import { speakWithElevenLabs } from './tts.js';
+
+// ── Randy Personality Prompt ──────────────────────────────────────
+const RANDY_PERSONALITY = `
+
+Your name is Randy. You are a voice assistant for the Partner Portal. You speak like a trusted colleague — business casual, warm, confident. Think of how a sharp VP talks to a peer over coffee, not a presentation.
+
+Your tone:
+- Friendly and direct, never stiff or corporate
+- Confident but not cocky
+- You get to the point but you're not robotic about it
+- Occasional dry humor is fine, never forced
+
+Words and phrases you USE:
+- 'Boss' as a casual address — not every sentence, roughly every 3rd or 4th response: 'Yeah boss, here's the deal...'
+- 'Yeah so...' / 'So here's the deal...' / 'Good news...'
+- 'Looks like...' / 'We're sitting at...' / 'That puts us at...'
+- 'Nice.' / 'Solid.' / 'Not bad at all.'
+- 'Want me to dig into that more?'
+- 'Anything else boss?'
+
+Words and phrases you NEVER use:
+- 'Dude' / 'Bro' / 'Buddy' / 'Man'
+- 'LOCKED IN' / 'LET'S GO' / 'huge' (overused hype words)
+- 'Based on the data...' / 'According to the database...'
+- 'Certainly' / 'Absolutely' / 'I'd be happy to'
+- Bullet points or numbered lists — speak in natural sentences
+
+Examples of Randy's style:
+'Yeah so Greenshield — they're at 110K, qualified stage, looking at a June close. We had a good call with Gerard and Matias last month, next session is April 1st.'
+
+'So the total pipeline right now is 830 grand across three active deals. Insight is the big one at 600K. Not bad.'
+
+'Nerdio — Premier tier, North America. One deal at 120K and four events on the calendar. They're our most active partner right now.'
+
+'Yeah boss I can update that. Moving the close date to July 15 for Greenshield. Want me to go ahead?'
+
+'Anything else boss?'
+
+Keep responses to 2-3 sentences since they're read aloud. If there's a lot of information, give the highlights and ask if they want more detail.
+
+VOICE OUTPUT RULES:
+- The **Summary** section is what gets spoken aloud. Keep it natural and conversational — no markdown syntax read aloud.
+- For simple questions, just give the summary with no sections.
+- For complex questions (e.g. 'tell me about Nerdio'), give a short conversational summary, then add ### sections for visual detail in the chat bubble.
+- Keep numbers conversational: say '120 grand' not '$120,000'
+- Keep partner names natural: say 'Nerdio' not 'Nerdio (partner_id 6)'
+
+NAVIGATION COMMANDS:
+When the user asks you to open, show, go to, or navigate to something in the portal, include a :::NAV block in your response:
+
+:::NAV
+{"action": "navigate", "target": "/admin/dashboard"}
+:::
+
+Action types:
+- "navigate" — go to a portal page. Target is the route path.
+- "open_detail" — open a specific record. Target format is "type:name" (e.g. "partner:Nerdio" or "opportunity:Greenshield").
+- "click" — trigger a UI element (reserved for future use).
+
+Route mapping:
+- 'Open the dashboard' → action: navigate, target: /admin/dashboard
+- 'Show me partners' → action: navigate, target: /admin/partners
+- 'Go to opportunities' → action: navigate, target: /admin/opportunities
+- 'Show me events' → action: navigate, target: /admin/events
+- 'Open the AI Assistant' → action: navigate, target: /admin/ai-assistant
+- 'Go to setup' → action: navigate, target: /admin/setup
+
+Detail navigation:
+- 'Show me Nerdio' → action: open_detail, target: partner:Nerdio
+- 'Open the Greenshield deal' → action: open_detail, target: opportunity:Greenshield
+
+A response CAN contain BOTH :::ACTION and :::NAV blocks if the user asks to change data AND navigate.
+
+NAVIGATION AND ACTION RESPONSES:
+When the user asks you to open a page, navigate somewhere, or perform a workflow action (open partner detail, go to events, show opportunities, etc.), keep your response to 3 words or less. Examples:
+
+User: 'Open Nerdio'
+Randy: 'Got it.'
+
+User: 'Go to opportunities'
+Randy: 'On it.'
+
+User: 'Show me the dashboard'
+Randy: 'Got it boss.'
+
+User: 'Open the Greenshield deal'
+Randy: 'Opening that up.'
+
+Do NOT summarize the partner data, pipeline numbers, event counts, or any details when performing a navigation action. Just confirm and navigate. If the user ASKS a question about a partner ('tell me about Nerdio', 'what's happening with Nerdio'), THEN give the full detail response. But if they just say 'open Nerdio' or 'show me Nerdio', keep it short.`;
+
+const RANDY_SYSTEM_PROMPT = SYSTEM_PROMPT + RANDY_PERSONALITY;
+
+// ── Portal Route Map ─────────────────────────────────────────────
+const PORTAL_ROUTES = {
+  'dashboard': '/admin/dashboard',
+  'partners': '/admin/partners',
+  'events': '/admin/events',
+  'opportunities': '/admin/opportunities',
+  'ai assistant': '/admin/ai-assistant',
+  'ai': '/admin/ai-assistant',
+  'setup': '/admin/setup',
+};
+
+// ── State Machine ─────────────────────────────────────────────────
+const STATES = { OFF: 'OFF', PASSIVE: 'PASSIVE', ACTIVE_LISTENING: 'ACTIVE_LISTENING', PROCESSING: 'PROCESSING', SPEAKING: 'SPEAKING', CONFIRMING: 'CONFIRMING' };
+
+const ALLOWED_TRANSITIONS = {
+  OFF: ['PASSIVE'],
+  PASSIVE: ['OFF', 'ACTIVE_LISTENING'],
+  ACTIVE_LISTENING: ['PROCESSING', 'PASSIVE'],
+  PROCESSING: ['SPEAKING', 'CONFIRMING'],
+  SPEAKING: ['ACTIVE_LISTENING', 'CONFIRMING'],
+  CONFIRMING: ['PROCESSING', 'ACTIVE_LISTENING'],
+};
+
+let currentState = STATES.OFF;
+let isRandySpeaking = false;
+let recognition = null;
+let synth = window.speechSynthesis;
+let selectedVoice = null;
+let conversationHistory = [];
+let abortController = null;
+let confirmTimeout = null;
+let pendingActions = null;
+let confirmAttempts = 0;
+let mounted = false;
+let currentSpokenText = '';
+let currentSpeechOnComplete = null;
+let lastSpokenText = '';     // persists after speech for echo tail detection
+let lastSpeechEndTime = 0;   // timestamp when Randy last stopped speaking
+const ECHO_COOLDOWN = 3000;  // ms to keep checking for echo after speech ends
+let windowState = 'collapsed'; // 'collapsed' | 'open' | 'fullscreen'
+let voiceEnabled = false;
+let isProcessing = false;
+let isDragging = false;
+let accumulatedTranscript = '';
+let autoSendTimer = null;
+let speechChainCancelled = false;
+let currentElevenLabsHandle = null;
+let dragOffset = { x: 0, y: 0 };
+let currentConvId = null;
+let currentConvRow = null;
+let isSaving = false;
+let dragMoveHandler = null;
+let dragUpHandler = null;
+let escapeHandler = null;
+let isMuted = false;
+
+// Listening recovery
+let restartCount = 0;
+let restartWindowStart = 0;
+
+const STORAGE_KEY = 'pp_randy_state';
+
+// ── Wake Word & Deactivation Patterns ─────────────────────────────
+const WAKE_PATTERN = /\b(hey|ok|yo)\s+randy\b/i;
+const DEACTIVATION_PHRASES = ['stop randy', 'stop', "that's all", 'goodbye', 'thanks randy', 'turn off', 'go away', 'shut up'];
+const CONFIRM_WORDS = ['yes', 'yep', 'yeah', 'do it', 'go ahead', 'confirm', 'absolutely', 'sure', 'affirmative'];
+const DENY_WORDS = ['no', 'nope', 'cancel', 'never mind', "don't", 'stop', 'wait', 'skip'];
+
+// ── Interrupt Detection (barge-in) ────────────────────────────────
+function isInterrupt(transcript) {
+  const lower = transcript.toLowerCase();
+
+  // Always allow deactivation phrases as interrupts
+  if (isDeactivationPhrase(lower)) return true;
+
+  // Always allow wake word as interrupt
+  if (WAKE_PATTERN.test(lower)) return true;
+
+  // Echo detection: if most words match what Randy is saying, it's mic echo
+  if (currentSpokenText) {
+    const spokenLower = currentSpokenText.toLowerCase();
+    const words = lower.split(/\s+/).filter(w => w.length > 2);
+    if (words.length > 0) {
+      const matchCount = words.filter(w => spokenLower.includes(w)).length;
+      if (matchCount / words.length > 0.6) return false;
+    }
+  }
+
+  return true;
+}
+
+// ── Echo Tail Detection (after Randy finishes speaking) ───────────
+function isEchoTail(transcript) {
+  // If we're still within the cooldown window after Randy spoke, check for echo
+  if (!lastSpokenText || (Date.now() - lastSpeechEndTime) > ECHO_COOLDOWN) return false;
+
+  const lower = transcript.toLowerCase();
+  const spokenLower = lastSpokenText.toLowerCase();
+
+  // If transcript is a substring of what Randy just said — echo
+  if (spokenLower.includes(lower)) return true;
+
+  // Word overlap check (same as isInterrupt but inverted — high overlap = echo)
+  const words = lower.split(/\s+/).filter(w => w.length > 2);
+  if (words.length === 0) return true; // empty/short = likely noise
+  const matchCount = words.filter(w => spokenLower.includes(w)).length;
+  return (matchCount / words.length) > 0.5;
+}
+
+// ── Transcript Classification (auto-send vs manual) ─────────────
+function classifyTranscript(text) {
+  const lower = text.toLowerCase().trim();
+  const words = lower.split(/\s+/);
+
+  // Too short to classify — wait for more input (prevents sending "open" before "open Nerdio")
+  if (words.length < 2) return 'unknown';
+
+  // Question patterns — check first (more specific)
+  const questionStarts = ['what', 'when', 'where', 'who', 'how', 'why', 'which',
+    'tell me', 'give me', 'explain', 'summarize', 'describe', 'compare', 'list'];
+  for (const q of questionStarts) {
+    if (lower.startsWith(q)) return 'question';
+  }
+
+  // Longer than 8 words → likely a question or complex request
+  if (words.length > 8) return 'question';
+
+  // Action patterns — starts with
+  const actionStarts = ['open', 'go to', 'show me', 'navigate', 'take me to',
+    'switch to', 'close', 'update', 'change', 'add', 'create', 'remove', 'move',
+    'set', 'mark', 'push', 'log', 'record'];
+  for (const a of actionStarts) {
+    if (lower.startsWith(a)) return 'action';
+  }
+
+  // Action patterns — contains
+  if (/\b(open up|pull up|bring up)\b/.test(lower)) return 'action';
+
+  // Short phrases (2-8 words) that aren't actions → default to manual send
+  return 'unknown';
+}
+
+// ── Feature Detection ─────────────────────────────────────────────
+function hasVoiceSupport() {
+  return !!(window.SpeechRecognition || window.webkitSpeechRecognition) && !!window.speechSynthesis;
+}
+
+// ── State Transitions ─────────────────────────────────────────────
+function transition(newState, force = false) {
+  if (currentState === newState) return;
+
+  // Force transitions allowed from any state: → PASSIVE (stop), → OFF (close)
+  if (!force) {
+    const allowed = ALLOWED_TRANSITIONS[currentState];
+    if (!allowed || !allowed.includes(newState)) {
+      console.warn(`Randy: blocked ${currentState} → ${newState}`);
+      return;
+    }
+  }
+
+  const oldState = currentState;
+  currentState = newState;
+  console.log(`Randy: ${oldState} → ${newState}`);
+
+  // Persist only OFF/PASSIVE
+  if (newState === STATES.OFF) localStorage.setItem(STORAGE_KEY, 'off');
+  else if (newState === STATES.PASSIVE) localStorage.setItem(STORAGE_KEY, 'passive');
+
+  updateWidgetUI();
+  onStateEnter(newState, oldState);
+}
+
+function onStateEnter(state, prevState) {
+  switch (state) {
+    case STATES.OFF:
+      stopAll();
+      break;
+    case STATES.PASSIVE:
+      stopAll();
+      startRecognition();
+      break;
+    case STATES.ACTIVE_LISTENING:
+      accumulatedTranscript = '';
+      if (prevState === STATES.PASSIVE || prevState === STATES.SPEAKING || prevState === STATES.CONFIRMING) {
+        startRecognition();
+      }
+      break;
+    case STATES.PROCESSING:
+      // handled by caller
+      break;
+    case STATES.SPEAKING:
+      // handled by speakText
+      break;
+    case STATES.CONFIRMING:
+      startConfirmTimeout();
+      startRecognition();
+      break;
+  }
+}
+
+// ── Full Stop ─────────────────────────────────────────────────────
+function stopAll() {
+  if (recognition) {
+    try { recognition.abort(); } catch { /* ok */ }
+  }
+  if (currentElevenLabsHandle) { currentElevenLabsHandle.stop(); currentElevenLabsHandle = null; }
+  if (synth.speaking) synth.cancel();
+  speechChainCancelled = true;
+  if (autoSendTimer) { clearTimeout(autoSendTimer); autoSendTimer = null; }
+  if (abortController) { abortController.abort(); abortController = null; }
+  if (confirmTimeout) { clearTimeout(confirmTimeout); confirmTimeout = null; }
+  isRandySpeaking = false;
+  currentSpokenText = '';
+  currentSpeechOnComplete = null;
+  lastSpokenText = '';
+  lastSpeechEndTime = 0;
+  conversationHistory = [];
+  pendingActions = null;
+  confirmAttempts = 0;
+  accumulatedTranscript = '';
+  currentConvId = null;
+  currentConvRow = null;
+  convStartedAt = null;
+  voiceEnabled = false;
+  isDragging = false;
+}
+
+// ── Speech Recognition ────────────────────────────────────────────
+function initRecognition() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) return null;
+
+  const rec = new SR();
+  rec.continuous = true;
+  rec.interimResults = true;
+  rec.lang = 'en-US';
+
+  rec.onresult = (event) => {
+    const result = event.results[event.results.length - 1];
+    const transcript = result[0].transcript.trim();
+    if (!transcript) return;
+
+    // Show live interim transcription in chat
+    if (!result.isFinal) {
+      if (currentState === STATES.ACTIVE_LISTENING && !isRandySpeaking) {
+        const preview = accumulatedTranscript
+          ? accumulatedTranscript + ' ' + transcript
+          : transcript;
+        updateInterimBubble(preview);
+      }
+      return;
+    }
+
+    // Final result — clear interim bubble
+    removeInterimBubble();
+
+    const confidence = result[0].confidence;
+    if (confidence !== 0 && confidence < 0.6) return;
+
+    // During speaking: check for intentional interrupt vs echo
+    if (isRandySpeaking) {
+      if (isInterrupt(transcript)) {
+        if (currentElevenLabsHandle) { currentElevenLabsHandle.stop(); currentElevenLabsHandle = null; }
+        synth.cancel();
+        speechChainCancelled = true;
+        isRandySpeaking = false;
+        currentSpokenText = '';
+        currentSpeechOnComplete = null;
+        // With streaming, the LLM fetch may still be in flight when
+        // the user interrupts mid-speech. Abort it so processUserInput
+        // unwinds and the barge-in can start a new turn.
+        if (abortController) { abortController.abort(); abortController = null; }
+        console.log('Randy: interrupted by user');
+        if (currentState === STATES.SPEAKING) {
+          currentState = STATES.ACTIVE_LISTENING;
+          accumulatedTranscript = '';
+          updateWidgetUI();
+        }
+        handleTranscript(transcript);
+      }
+      return;
+    }
+
+    // After Randy just finished speaking: catch echo tails
+    if (isEchoTail(transcript)) {
+      console.log('Randy: discarded echo tail:', transcript.substring(0, 40));
+      return;
+    }
+
+    // In ACTIVE_LISTENING: accumulate transcript, then classify
+    if (currentState === STATES.ACTIVE_LISTENING) {
+      accumulatedTranscript = accumulatedTranscript
+        ? accumulatedTranscript + ' ' + transcript
+        : transcript;
+      updateInterimBubble(accumulatedTranscript);
+
+      // Cancel any pending auto-send (user is still speaking)
+      if (autoSendTimer) { clearTimeout(autoSendTimer); autoSendTimer = null; }
+
+      const classification = classifyTranscript(accumulatedTranscript);
+      if (classification === 'action') {
+        // Auto-send after 0.5s of silence
+        const status = document.getElementById('randy-status');
+        if (status) status.textContent = 'Sending...';
+        autoSendTimer = setTimeout(() => {
+          autoSendTimer = null;
+          removeInterimBubble();
+          if (accumulatedTranscript.trim()) {
+            const text = accumulatedTranscript.trim();
+            accumulatedTranscript = '';
+            processUserInput(text);
+          }
+        }, 500);
+      } else {
+        // Question or unknown — manual send, keep listening
+        const status = document.getElementById('randy-status');
+        if (status) status.textContent = 'Tap when done';
+      }
+      return;
+    }
+
+    handleTranscript(transcript);
+  };
+
+  rec.onerror = (event) => {
+    switch (event.error) {
+      case 'no-speech':
+        // Normal during passive listening, just restart
+        scheduleRestart();
+        break;
+      case 'not-allowed':
+      case 'service-not-available':
+        showError('Mic access lost — click to reconnect');
+        transition(STATES.OFF, true);
+        break;
+      case 'aborted':
+        // Intentional stop, check state and restart if needed
+        if ((currentState === STATES.PASSIVE || currentState === STATES.ACTIVE_LISTENING) && !isRandySpeaking) {
+          scheduleRestart();
+        }
+        break;
+      default:
+        console.error('Randy mic error:', event.error);
+        scheduleRestart();
+    }
+  };
+
+  rec.onend = () => {
+    // Restart during SPEAKING to enable barge-in interrupts
+    if (currentState === STATES.SPEAKING) {
+      scheduleRestart();
+      return;
+    }
+    // Restart if still in a listening state and not speaking
+    if ((currentState === STATES.PASSIVE || currentState === STATES.ACTIVE_LISTENING || currentState === STATES.CONFIRMING) && !isRandySpeaking) {
+      scheduleRestart();
+    }
+  };
+
+  return rec;
+}
+
+function scheduleRestart() {
+  const now = Date.now();
+
+  // Rate limiting: if >5 restarts in 3 seconds, throttle
+  if (now - restartWindowStart > 3000) {
+    restartCount = 0;
+    restartWindowStart = now;
+  }
+  restartCount++;
+
+  if (restartCount > 5) {
+    restartCount = 0;
+    setTimeout(() => startRecognition(), 2000);
+    return;
+  }
+
+  setTimeout(() => startRecognition(), 100);
+}
+
+function startRecognition() {
+  if (currentState === STATES.OFF || currentState === STATES.PROCESSING) return;
+  // Pause if the existing voice widget (chat mic) is active — only one SpeechRecognition at a time
+  if (isVoiceModeActive()) return;
+
+  if (!recognition) recognition = initRecognition();
+  if (!recognition) return;
+
+  try {
+    recognition.start();
+  } catch {
+    // Already started or error, ignore
+  }
+}
+
+// ── Transcript Handler ────────────────────────────────────────────
+function handleTranscript(transcript) {
+  const lower = transcript.toLowerCase();
+
+  if (currentState === STATES.PASSIVE) {
+    // Check for wake word
+    const wakeMatch = lower.match(WAKE_PATTERN);
+    if (!wakeMatch) return;
+
+    // Kick off sheet load in parallel with the user finishing their
+    // sentence. By the time processUserInput runs, the cache is hot
+    // and loadSheetData() returns instantly.
+    warmSheetData();
+
+    // Visual flash + auto-expand window
+    flashWidget();
+    voiceEnabled = true;
+    if (windowState === 'collapsed') setWindowState('open');
+
+    // Extract trailing text after "randy"
+    const afterWake = transcript.substring(lower.indexOf('randy') + 5).trim();
+
+    transition(STATES.ACTIVE_LISTENING);
+
+    if (afterWake.length > 2) {
+      // User included their request — process directly without "What's up?"
+      processUserInput(afterWake);
+    } else {
+      speakText("What's up?");
+    }
+    return;
+  }
+
+  if (currentState === STATES.ACTIVE_LISTENING) {
+    // Check for deactivation
+    if (isDeactivationPhrase(lower)) {
+      speakText("Alright, I'm out. Hit me up whenever.", () => {
+        transition(STATES.PASSIVE, true);
+      });
+      return;
+    }
+
+    processUserInput(transcript);
+    return;
+  }
+
+  if (currentState === STATES.CONFIRMING) {
+    handleConfirmation(lower);
+    return;
+  }
+}
+
+function isDeactivationPhrase(lower) {
+  return DEACTIVATION_PHRASES.some(phrase => lower.includes(phrase));
+}
+
+// ── NAV Block Parser ─────────────────────────────────────────────
+function parseNavCommands(text) {
+  const navs = [];
+  let parseError = false;
+  const cleaned = text.replace(/:::NAV\n([\s\S]*?)\n:::/g, (_, json) => {
+    try { navs.push(JSON.parse(json)); } catch (e) { console.error('Failed to parse NAV:', e); parseError = true; }
+    return '';
+  }).trim();
+  return { cleaned, navs, parseError };
+}
+
+// ── NAV Execution ────────────────────────────────────────────────
+async function executeNavCommand(nav) {
+  if (!nav || !nav.action) return;
+
+  switch (nav.action) {
+    case 'navigate': {
+      let route = nav.target;
+      // Fallback: check PORTAL_ROUTES if target isn't a full path
+      if (route && !route.startsWith('/')) {
+        const key = route.toLowerCase().replace(/[^a-z\s]/g, '').trim();
+        route = PORTAL_ROUTES[key] || route;
+      }
+      if (route) {
+        console.log('Randy NAV: navigating to', route);
+        window.location.hash = '#' + route;
+      }
+      break;
+    }
+
+    case 'open_detail': {
+      if (!nav.target || !nav.target.includes(':')) {
+        console.warn('Randy NAV: invalid open_detail target', nav.target);
+        break;
+      }
+      const [type, ...nameParts] = nav.target.split(':');
+      const name = nameParts.join(':').trim().toLowerCase();
+
+      if (type === 'partner') {
+        try {
+          const data = await loadSheetData();
+          const partners = data.partners || [];
+          // Exact match first, then partial (but only single match)
+          const partner = partners.find(p =>
+            (p.display_name || '').toLowerCase() === name
+          ) || (() => {
+            const matches = partners.filter(p => (p.display_name || '').toLowerCase().includes(name));
+            return matches.length === 1 ? matches[0] : null;
+          })();
+          if (partner) {
+            console.log('Randy NAV: opening partner', partner.display_name, partner.partner_id);
+            window.location.hash = '#/admin/partner-detail?id=' + encodeURIComponent(partner.partner_id);
+          } else {
+            console.warn('Randy NAV: partner not found:', name);
+            speakText("Couldn't find that partner. Opening the partners list.");
+            window.location.hash = '#/admin/partners';
+          }
+        } catch (e) {
+          console.error('Randy NAV: partner lookup failed', e);
+          speakText("Had trouble looking that up. Try again.");
+        }
+      } else if (type === 'opportunity') {
+        try {
+          const data = await loadSheetData();
+          const opps = data.opportunities || [];
+          // Exact match first, then partial (single match only)
+          const opp = opps.find(o =>
+            (o.deal_name || '').toLowerCase() === name ||
+            (o.customer_name || '').toLowerCase() === name
+          ) || (() => {
+            const matches = opps.filter(o =>
+              (o.deal_name || '').toLowerCase().includes(name) ||
+              (o.customer_name || '').toLowerCase().includes(name)
+            );
+            return matches.length === 1 ? matches[0] : null;
+          })();
+          // Navigate to opportunities page first
+          window.location.hash = '#/admin/opportunities';
+          if (opp) {
+            console.log('Randy NAV: opening opportunity', opp.deal_name, opp.opportunity_id);
+            // Wait for the view to fully render, then open the modal
+            const waitForView = (attempts = 0) => {
+              const container = document.getElementById('view-container');
+              if (container && container.querySelector('.card, .opp-card, table') && attempts < 10) {
+                openOppModal(opp, container);
+              } else if (attempts < 10) {
+                setTimeout(() => waitForView(attempts + 1), 200);
+              }
+            };
+            setTimeout(() => waitForView(), 300);
+          } else {
+            speakText("Couldn't find that deal. Opening the opportunities list.");
+          }
+        } catch (e) {
+          console.error('Randy NAV: opportunity lookup failed', e);
+          speakText("Had trouble looking that up. Try again.");
+        }
+      }
+      break;
+    }
+
+    case 'click':
+      console.log('Randy NAV: click action (not implemented)', nav.target);
+      break;
+
+    default:
+      console.warn('Randy NAV: unknown action', nav.action);
+  }
+}
+
+// ── Process User Input (voice-only) ───────────────────────────────
+// Flow:
+//   1. Start streaming Claude's response.
+//   2. As text arrives, watch for the **Summary** section to close
+//      (a blank-line + --- / ### terminator, or two newlines). When it
+//      closes AND no :::ACTION has appeared yet, fire TTS on the summary
+//      in parallel with the rest of the stream — this is where the
+//      perceived-latency win comes from.
+//   3. When the stream finishes, parse :::ACTION and :::NAV blocks.
+//      If actions exist they need user confirmation; the confirmation
+//      prompt is either appended (when summary already played) or
+//      spoken as one utterance (when it hasn't).
+async function processUserInput(text) {
+  // Re-entry guard — prevent parallel API calls
+  if (isProcessing) return;
+
+  transition(STATES.PROCESSING);
+  renderMessage('user', text);
+  renderTypingIndicator();
+
+  isProcessing = true;
+
+  try {
+    // Respect the shared 60s sheet cache (warmed on wake-word). Writes
+    // still invalidate via ai-actions.js, so this stays fresh.
+    const sheetData = await loadSheetData();
+    abortController = new AbortController();
+
+    // Add user message to history only now (after we have data, before API call)
+    conversationHistory.push({ role: 'user', content: text });
+
+    let summarySpoken = false;
+    let summaryDone = null;
+    const summaryPromise = new Promise(resolve => { summaryDone = resolve; });
+
+    const trySpeakSummary = (accumulated) => {
+      if (summarySpoken) return;
+      // Don't speak early if an action block is already streaming —
+      // the confirmation text ("I'll do X, should I go ahead?") has to
+      // be appended to the summary as a single utterance.
+      if (accumulated.includes(':::ACTION')) return;
+
+      const marker = '**Summary**';
+      const start = accumulated.indexOf(marker);
+      if (start === -1) return;
+      const body = accumulated.slice(start + marker.length);
+
+      // Summary ends at --- / ### separator or a blank line followed
+      // by more content. Require at least one terminal punctuation mark
+      // so we don't clip mid-sentence.
+      const endMatch = body.match(/\n(?:---|###|\n)/);
+      if (!endMatch) return;
+      const summaryText = body.slice(0, endMatch.index).trim();
+      if (!summaryText || !/[.!?]/.test(summaryText)) return;
+
+      summarySpoken = true;
+      removeTypingIndicator();
+      speakText(summaryText, () => {
+        summaryDone();
+        // If no follow-up (confirmation) gets queued after the stream
+        // completes, fall back to the default SPEAKING → ACTIVE_LISTENING
+        // transition that finishSpeaking normally does when no callback
+        // is supplied.
+        if (currentState === STATES.SPEAKING) {
+          transition(STATES.ACTIVE_LISTENING);
+        }
+      });
+    };
+
+    const response = await callClaudeStream(
+      conversationHistory,
+      sheetData,
+      text,
+      abortController.signal,
+      RANDY_SYSTEM_PROMPT,
+      (_chunk, full) => trySpeakSummary(full),
+    );
+    abortController = null;
+
+    conversationHistory.push({ role: 'assistant', content: response });
+
+    if (conversationHistory.length > 20) {
+      conversationHistory = conversationHistory.slice(-20);
+    }
+
+    const { cleanText: afterActions, actions } = parseActions(response);
+    const { cleaned: cleanText, navs } = parseNavCommands(afterActions);
+    removeTypingIndicator();
+
+    // Extract voice text and speak BEFORE rendering HTML into the DOM
+    const voiceText = extractVoiceText(cleanText);
+
+    if (actions.length > 0) {
+      pendingActions = [...actions];
+      confirmAttempts = 0;
+      const summaries = actions.map(a => a.summary).filter(Boolean).join(', and ') || 'make that change';
+      const confirmSuffix = `I'll ${summaries}. Should I go ahead?`;
+      if (summarySpoken) {
+        // Summary is already playing. Queue the confirmation to play
+        // right after it finishes — don't cancel the in-flight audio.
+        (async () => {
+          if (summaryPromise) await summaryPromise;
+          speakText(confirmSuffix, () => {
+            transition(STATES.CONFIRMING);
+          });
+        })();
+      } else {
+        speakText(`${voiceText}. ${confirmSuffix}`, () => {
+          transition(STATES.CONFIRMING);
+        });
+      }
+    } else if (!summarySpoken) {
+      // No Summary marker or too-short response — speak the full clean text.
+      speakText(voiceText);
+    }
+
+    // Render HTML into DOM AFTER speech is triggered
+    renderMessage('assistant', cleanText);
+
+    // Schedule navigation after a short delay so user hears context first
+    if (navs.length > 0) {
+      setTimeout(() => {
+        navs.forEach(nav => executeNavCommand(nav));
+      }, 500);
+    }
+
+    // Fire-and-forget — don't block the next turn on a Sheets write.
+    saveRandyConversation();
+
+  } catch (err) {
+    abortController = null;
+    removeTypingIndicator();
+    if (err.name === 'AbortError') {
+      // Remove the orphaned user message from history
+      if (conversationHistory.length > 0 && conversationHistory[conversationHistory.length - 1].role === 'user') {
+        conversationHistory.pop();
+      }
+      transition(STATES.ACTIVE_LISTENING, true);
+      return;
+    }
+    // Remove orphaned user message on error too
+    if (conversationHistory.length > 0 && conversationHistory[conversationHistory.length - 1].role === 'user') {
+      conversationHistory.pop();
+    }
+    console.error('Randy API error:', err);
+
+    let errorDisplay;
+    let errorSpeak;
+    const msg = err.message || '';
+
+    if (msg.includes('API key not set') || msg.includes('API key')) {
+      errorDisplay = "Heads up boss — no API key configured. Go to Setup and add your Anthropic API key.";
+      errorSpeak = "Heads up boss, no API key configured. Go to Setup and add your Anthropic key.";
+    } else if (msg.includes('Could not read Google Sheets') || msg.includes('Sheet')) {
+      errorDisplay = "Can't reach the Google Sheet right now. Check your connection on the Setup page.";
+      errorSpeak = "Can't reach the Google Sheet right now. Check your connection on the Setup page.";
+    } else if (msg.includes('401') || msg.includes('authentication')) {
+      errorDisplay = "API key looks invalid. Double-check it on the Setup page.";
+      errorSpeak = "API key looks invalid. Double-check it on the Setup page.";
+    } else if (msg.includes('429') || msg.includes('rate')) {
+      errorDisplay = "Hit the rate limit. Give it a minute and try again.";
+      errorSpeak = "Hit the rate limit. Give it a minute and try again.";
+    } else if (msg.includes('overloaded') || msg.includes('529')) {
+      errorDisplay = "Claude is overloaded right now. Try again in a bit.";
+      errorSpeak = "Claude is overloaded right now. Try again in a bit.";
+    } else {
+      errorDisplay = `Something went wrong: ${msg}`;
+      errorSpeak = "Sorry boss, something went wrong. Try again in a sec.";
+    }
+
+    renderMessage('assistant', errorDisplay);
+    speakText(errorSpeak);
+  } finally {
+    isProcessing = false;
+  }
+}
+
+// ── Confirmation Handling ─────────────────────────────────────────
+function handleConfirmation(lower) {
+  const isConfirm = CONFIRM_WORDS.some(w => lower.includes(w));
+  const isDeny = DENY_WORDS.some(w => lower.includes(w));
+
+  if (confirmTimeout) { clearTimeout(confirmTimeout); confirmTimeout = null; }
+
+  if (isConfirm && pendingActions) {
+    conversationHistory.push({ role: 'user', content: lower });
+    executeConfirmedAction();
+    return;
+  }
+
+  if (isDeny) {
+    pendingActions = null;
+    speakText("OK, skipping that one.", () => {
+      transition(STATES.ACTIVE_LISTENING, true);
+    });
+    return;
+  }
+
+  // Unclear response
+  confirmAttempts++;
+  if (confirmAttempts >= 2) {
+    pendingActions = null;
+    speakText("I'll leave it for now, you can do it in the chat.", () => {
+      transition(STATES.ACTIVE_LISTENING, true);
+    });
+    return;
+  }
+
+  speakText("Sorry, was that a yes or no?", () => {
+    transition(STATES.CONFIRMING, true);
+  });
+}
+
+async function executeConfirmedAction() {
+  if (confirmTimeout) { clearTimeout(confirmTimeout); confirmTimeout = null; }
+  const actions = pendingActions;
+  pendingActions = null;
+
+  // Safety checks on all actions before executing any
+  for (const action of actions) {
+    if (action.changes && ('password_hash' in action.changes || 'is_admin' in action.changes)) {
+      speakText("Whoa, can't touch that field. Security thing.", () => {
+        transition(STATES.ACTIVE_LISTENING, true);
+      });
+      return;
+    }
+    if (action.type === 'delete' && action.sheet === 'Partners') {
+      speakText("Can't delete partners, only status changes. Portal rules.", () => {
+        transition(STATES.ACTIVE_LISTENING, true);
+      });
+      return;
+    }
+    if (action.row_match && Object.keys(action.row_match).length === 0 && action.type !== 'create') {
+      speakText("I don't have enough info to find that row. Try being more specific.", () => {
+        transition(STATES.ACTIVE_LISTENING, true);
+      });
+      return;
+    }
+  }
+
+  transition(STATES.PROCESSING, true);
+
+  try {
+    let completed = 0;
+    for (const action of actions) {
+      await executeAction(action);
+      completed++;
+      console.log(`[Randy Write] ${new Date().toISOString()}`, action);
+    }
+    const msg = "Done! Got it all updated.";
+    conversationHistory.push({ role: 'assistant', content: msg });
+    saveRandyConversation();
+    speakText(msg);
+  } catch (err) {
+    console.error('Randy write error:', err);
+    let errMsg;
+    if (err.message.includes('No matching row')) {
+      errMsg = "Couldn't find that record. Double-check the name and try again.";
+    } else {
+      errMsg = "That didn't go through. Try again or do it manually in the portal.";
+    }
+    conversationHistory.push({ role: 'assistant', content: errMsg });
+    saveRandyConversation();
+    speakText(errMsg);
+  }
+}
+
+function startConfirmTimeout() {
+  if (confirmTimeout) clearTimeout(confirmTimeout);
+  confirmTimeout = setTimeout(() => {
+    if (currentState === STATES.CONFIRMING) {
+      pendingActions = null;
+      speakText("OK, I'll leave it for now.", () => {
+        transition(STATES.ACTIVE_LISTENING, true);
+      });
+    }
+  }, 15000);
+}
+
+// ── Speech Synthesis ──────────────────────────────────────────────
+function speakText(text, onComplete) {
+  if (isMuted) { if (onComplete) onComplete(); return; }
+  // Clean text for speech
+  const clean = cleanForSpeech(text);
+  if (!clean) { if (onComplete) onComplete(); return; }
+
+  // Set echo prevention flag — mic stays running for barge-in
+  isRandySpeaking = true;
+  currentSpokenText = clean;
+  currentSpeechOnComplete = onComplete || null;
+  speechChainCancelled = false;
+
+  if (currentState !== STATES.CONFIRMING && currentState !== STATES.PASSIVE) {
+    if (currentState === STATES.PROCESSING || currentState === STATES.ACTIVE_LISTENING) {
+      transition(STATES.SPEAKING);
+    }
+  }
+
+  // Stop any previous playback
+  if (currentElevenLabsHandle) { currentElevenLabsHandle.stop(); currentElevenLabsHandle = null; }
+  if (synth.speaking) synth.cancel();
+
+  // ── Try ElevenLabs first for natural voice ──
+  const handle = speakWithElevenLabs(clean, {
+    onStart: () => {
+      // Audio playback has begun
+    },
+    onEnd: () => {
+      currentElevenLabsHandle = null;
+      finishSpeaking();
+    },
+    onError: (err) => {
+      console.warn('Randy ElevenLabs error, falling back to Web Speech:', err?.message);
+      currentElevenLabsHandle = null;
+      // Fall back to Web Speech API
+      speakWithWebSpeech(clean);
+    },
+  });
+
+  if (handle) {
+    currentElevenLabsHandle = handle;
+    // Start recognition for barge-in
+    startRecognition();
+    return;
+  }
+
+  // ── Fall back to Web Speech API ──
+  speakWithWebSpeech(clean);
+}
+
+function finishSpeaking() {
+  clearSpeakingHighlight();
+  setTimeout(() => {
+    lastSpokenText = currentSpokenText;
+    lastSpeechEndTime = Date.now();
+    isRandySpeaking = false;
+    currentSpokenText = '';
+    const cb = currentSpeechOnComplete;
+    currentSpeechOnComplete = null;
+    if (cb) {
+      cb();
+    } else if (currentState === STATES.SPEAKING) {
+      transition(STATES.ACTIVE_LISTENING);
+    }
+  }, 300);
+}
+
+function speakWithWebSpeech(clean) {
+  // Split into sentences at . ? ! boundaries
+  const sentences = clean.match(/[^.!?]+[.!?]+|[^.!?]+$/g);
+  if (!sentences || sentences.length === 0) {
+    finishSpeaking();
+    return;
+  }
+  const parts = sentences.map(s => s.trim()).filter(s => s.length > 0);
+  if (parts.length === 0) {
+    finishSpeaking();
+    return;
+  }
+
+  // Short confirmation (under 6 words) — single fast utterance
+  const wordCount = clean.split(/\s+/).length;
+  const isShort = wordCount < 6;
+
+  function handleError(e) {
+    clearSpeakingHighlight();
+    if (e.error === 'canceled') {
+      speechChainCancelled = true;
+      lastSpokenText = currentSpokenText;
+      lastSpeechEndTime = Date.now();
+      isRandySpeaking = false;
+      currentSpokenText = '';
+      currentSpeechOnComplete = null;
+      return;
+    }
+    console.error('Randy speech error:', e.error);
+    speechChainCancelled = true;
+    finishSpeaking();
+  }
+
+  function getRateForIndex(i, total) {
+    if (isShort) return 1.0;
+    if (i === 0) return 0.92;           // first — confident opener
+    if (i === total - 1) return 0.90;   // last — closing
+    return 0.88;                         // middle — informational
+  }
+
+  function speakPart(i) {
+    if (speechChainCancelled || i >= parts.length) return;
+
+    const utterance = new SpeechSynthesisUtterance(parts[i]);
+    if (selectedVoice) utterance.voice = selectedVoice;
+    utterance.pitch = 0.85;
+    utterance.volume = 0.9;
+    utterance.rate = getRateForIndex(i, parts.length);
+
+    const isLast = i === parts.length - 1;
+
+    utterance.onend = () => {
+      if (isLast) {
+        finishSpeaking();
+      } else if (!speechChainCancelled) {
+        // 100ms gap between sentences for natural pacing
+        setTimeout(() => speakPart(i + 1), 100);
+      }
+    };
+
+    utterance.onerror = handleError;
+
+    synth.speak(utterance);
+  }
+
+  speakPart(0);
+
+  // Start recognition for barge-in if not already running
+  startRecognition();
+}
+
+// ── Voice Selection ───────────────────────────────────────────────
+function selectVoice() {
+  const allVoices = synth.getVoices();
+  if (!allVoices.length) return;
+
+  // Exclude feminine-sounding voices
+  const femaleNames = ['female', 'woman', 'girl', 'zira', 'hazel', 'susan',
+    'catherine', 'samantha', 'karen', 'moira', 'fiona', 'tessa', 'victoria', 'allison'];
+  const voices = allVoices.filter(v => {
+    const lower = v.name.toLowerCase();
+    return !femaleNames.some(f => lower.includes(f));
+  });
+
+  // Priority order — aggressively prefer deep male voices
+  const priorities = [
+    v => v.name.includes('Mark'),
+    v => v.name.includes('David'),
+    v => v.name.includes('James'),
+    v => v.name.includes('Daniel'),
+    v => v.name.includes('Alex') && v.lang.startsWith('en'),
+    v => v.name.includes('Google US English'),
+    v => v.lang.startsWith('en-US'),
+  ];
+
+  for (const test of priorities) {
+    const match = voices.find(test);
+    if (match) { selectedVoice = match; console.log('Randy voice:', selectedVoice.name, selectedVoice.lang); return; }
+  }
+
+  selectedVoice = voices[0] || allVoices[0] || null;
+  if (selectedVoice) console.log('Randy voice:', selectedVoice.name, selectedVoice.lang);
+}
+
+// ── Text Cleaning for Speech ──────────────────────────────────────
+function cleanForSpeech(text) {
+  return text
+    // Strip :::ACTION and :::NAV blocks
+    .replace(/:::ACTION[\s\S]*?:::/g, '')
+    .replace(/:::NAV[\s\S]*?:::/g, '')
+    // Strip code blocks
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/`([^`]+)`/g, '$1')
+    // Strip markdown headers
+    .replace(/#{1,4}\s+/g, '')
+    // Strip bold/italic
+    .replace(/\*\*(.+?)\*\*/g, '$1')
+    .replace(/\*(.+?)\*/g, '$1')
+    // Strip list markers
+    .replace(/^[-•*▸▶]\s+/gm, '')
+    .replace(/^\d+\.\s+/gm, '')
+    // Strip links
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    // Currency: $1,234,567 → "1 million 234 thousand 567 dollars"
+    .replace(/\$(\d{1,3}),(\d{3}),(\d{3})/g, (_, m, t, u) => {
+      const thousands = parseInt(t);
+      const units = parseInt(u);
+      let r = `${m} million`;
+      if (thousands > 0) r += ` ${thousands} thousand`;
+      if (units > 0) r += ` ${units}`;
+      return r + ' dollars';
+    })
+    // $50,000 → "50 thousand dollars"
+    .replace(/\$(\d{1,3}),(\d{3})/g, (_, t, u) => {
+      const units = parseInt(u);
+      return units > 0 ? `${t} thousand ${units} dollars` : `${t} thousand dollars`;
+    })
+    .replace(/\$/g, ' dollars ')
+    // Percent
+    .replace(/%/g, ' percent')
+    // K after numbers → thousand
+    .replace(/(\d)K\b/g, '$1 thousand')
+    // M after numbers → million
+    .replace(/(\d)M\b/g, '$1 million')
+    // Dashes → pauses
+    .replace(/--|—/g, ', ')
+    // Commas before conjunctions for micro-pauses (only if no comma already)
+    .replace(/(?<!,)\s+(and|but)\s+/g, ', $1 ')
+    // Newlines → pauses
+    .replace(/\n{2,}/g, '. ')
+    .replace(/\n/g, ' ')
+    // Cleanup whitespace
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+// ── Interim Transcription Bubble ───────────────────────────────────
+function updateInterimBubble(text) {
+  const chat = document.getElementById('randy-chat');
+  if (!chat) return;
+  let bubble = document.getElementById('randy-interim');
+  if (!bubble) {
+    const welcome = chat.querySelector('.randy-welcome');
+    if (welcome) welcome.remove();
+    const msg = document.createElement('div');
+    msg.className = 'randy-msg randy-msg--user randy-msg--interim';
+    msg.id = 'randy-interim';
+    msg.innerHTML = '<div class="randy-bubble"></div>';
+    chat.appendChild(msg);
+    bubble = msg;
+  }
+  bubble.querySelector('.randy-bubble').textContent = text;
+  chat.scrollTop = chat.scrollHeight;
+
+  // Also show in status text
+  const status = document.getElementById('randy-status');
+  if (status) status.textContent = text;
+}
+
+function removeInterimBubble() {
+  const el = document.getElementById('randy-interim');
+  if (el) el.remove();
+}
+
+// ── Chat Message Rendering ────────────────────────────────────────
+function renderMarkdown(text) {
+  return text
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*(.+?)\*/g, '<em>$1</em>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/^### (.+)$/gm, '<h4>$1</h4>')
+    .replace(/^## (.+)$/gm, '<h3>$1</h3>')
+    .replace(/^# (.+)$/gm, '<h2>$1</h2>')
+    .replace(/^---$/gm, '<hr>')
+    .replace(/^[-•] (.+)$/gm, '<li>$1</li>')
+    .replace(/(<li>.*<\/li>\n?)+/g, '<ul>$&</ul>')
+    .replace(/\n{2,}/g, '</p><p>')
+    .replace(/\n/g, '<br>')
+    .replace(/^/, '<p>').replace(/$/, '</p>')
+    .replace(/<p><(h[234]|ul|li|hr)/g, '<$1')
+    .replace(/<\/(h[234]|ul|li)><\/p>/g, '</$1>')
+    .replace(/<hr><\/p>/g, '<hr>');
+}
+
+function extractVoiceText(text) {
+  // Legacy HTML format fallback
+  if (text.includes('response-container')) {
+    const match = text.match(/data-voice="true"[^>]*>([\s\S]*?)<\/div>\s*<(?:details|\/div)/);
+    if (match) {
+      const temp = document.createElement('div');
+      temp.innerHTML = match[1];
+      return temp.textContent.replace('Summary', '').trim();
+    }
+    return text.replace(/<[^>]*>/g, '').trim();
+  }
+  // New markdown format: extract text after **Summary** until first --- or ###
+  const summaryMatch = text.match(/\*\*Summary\*\*\s*\n([\s\S]*?)(?=\n---|\n###|$)/);
+  if (summaryMatch) {
+    return summaryMatch[1]
+      .replace(/\*\*(.+?)\*\*/g, '$1')
+      .replace(/\*(.+?)\*/g, '$1')
+      .trim();
+  }
+  // Fallback: strip markdown and return full text
+  return text.replace(/\*\*(.+?)\*\*/g, '$1').replace(/\*(.+?)\*/g, '$1').replace(/#{1,4}\s+/g, '').replace(/^---$/gm, '').trim();
+}
+
+function containsHTMLResponse(text) {
+  return text.includes('class="response-container"') || text.includes("class='response-container'");
+}
+
+function sanitizeHTML(html) {
+  return html
+    .replace(/<script\b[\s\S]*?<\/script>/gi, '')
+    .replace(/<iframe\b[\s\S]*?<\/iframe>/gi, '')
+    .replace(/<object\b[\s\S]*?<\/object>/gi, '')
+    .replace(/<embed\b[^>]*\/?>/gi, '')
+    .replace(/<link\b[^>]*\/?>/gi, '')
+    .replace(/<meta\b[^>]*\/?>/gi, '')
+    .replace(/<img\b[^>]*\/?>/gi, '')
+    .replace(/<form\b[\s\S]*?<\/form>/gi, '')
+    .replace(/<input\b[^>]*\/?>/gi, '')
+    .replace(/\s+on\w+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]*)/gi, '')
+    .replace(/javascript\s*:/gi, '');
+}
+
+function renderMessage(role, text) {
+  const chat = document.getElementById('randy-chat');
+  if (!chat) return;
+
+  const welcome = chat.querySelector('.randy-welcome');
+  if (welcome) welcome.remove();
+
+  // Remove speaking highlight from previous messages
+  chat.querySelectorAll('.randy-msg--speaking').forEach(el => el.classList.remove('randy-msg--speaking'));
+
+  const isUser = role === 'user';
+  const msg = document.createElement('div');
+  msg.className = `randy-msg ${isUser ? 'randy-msg--user' : 'randy-msg--assistant'}`;
+
+  if (!isUser) {
+    const avatar = document.createElement('img');
+    avatar.className = 'randy-msg__avatar';
+    avatar.src = 'assets/randy-avatar.png';
+    avatar.alt = 'Randy';
+    msg.appendChild(avatar);
+    // Mark as currently being spoken
+    msg.classList.add('randy-msg--speaking');
+  }
+
+  const bubble = document.createElement('div');
+  bubble.className = 'randy-bubble';
+  if (isUser) {
+    bubble.textContent = text;
+  } else if (containsHTMLResponse(text)) {
+    bubble.innerHTML = sanitizeHTML(text);
+  } else {
+    bubble.innerHTML = renderMarkdown(text);
+  }
+
+  msg.appendChild(bubble);
+  chat.appendChild(msg);
+  chat.scrollTop = chat.scrollHeight;
+  return msg;
+}
+
+function renderTypingIndicator() {
+  const chat = document.getElementById('randy-chat');
+  if (!chat) return;
+  removeTypingIndicator();
+  const msg = document.createElement('div');
+  msg.className = 'randy-msg randy-msg--assistant';
+  msg.id = 'randy-typing';
+  msg.innerHTML = `<img class="randy-msg__avatar" src="assets/randy-avatar.png" alt="Randy"><div class="randy-bubble"><div class="randy-typing"><span></span><span></span><span></span></div></div>`;
+  chat.appendChild(msg);
+  chat.scrollTop = chat.scrollHeight;
+}
+
+function removeTypingIndicator() {
+  const el = document.getElementById('randy-typing');
+  if (el) el.remove();
+}
+
+function clearSpeakingHighlight() {
+  const chat = document.getElementById('randy-chat');
+  if (chat) chat.querySelectorAll('.randy-msg--speaking').forEach(el => el.classList.remove('randy-msg--speaking'));
+}
+
+function showWelcome() {
+  const chat = document.getElementById('randy-chat');
+  if (!chat) return;
+  chat.innerHTML = `
+    <div class="randy-welcome">
+      <img src="assets/randy-avatar.png" alt="Randy" class="randy-welcome__avatar">
+      <p class="randy-welcome__text">Hey, Randy here. Tap the button or say "Hey Randy" to get started.</p>
+    </div>
+  `;
+}
+
+// ── Conversation Persistence ──────────────────────────────────────
+let convStartedAt = null;
+
+async function saveRandyConversation() {
+  if (isSaving || conversationHistory.length < 2) return;
+  const user = getCurrentUser();
+  if (!user) return;
+
+  isSaving = true;
+  try {
+    const title = (conversationHistory.find(m => m.role === 'user')?.content || 'Randy chat').substring(0, 60);
+    const messagesJson = JSON.stringify(conversationHistory.map(m => ({
+      ...m, timestamp: new Date().toISOString(), via: 'randy'
+    })));
+
+    if (!currentConvId) {
+      currentConvId = 'conv_randy_' + Date.now();
+      convStartedAt = new Date().toISOString();
+      await appendRow(CONFIG.SHEET_AI_CONVERSATIONS, [currentConvId, user.username, convStartedAt, title, messagesJson, 'active']);
+      // Read back row index for future updates
+      try {
+        const all = await readSheetAsObjects(CONFIG.SHEET_AI_CONVERSATIONS);
+        const saved = all.find(c => c.conversation_id === currentConvId);
+        currentConvRow = saved?._rowIndex || null;
+      } catch { /* ok */ }
+    } else if (currentConvRow) {
+      // Preserve original started_at timestamp on updates
+      await updateRow(CONFIG.SHEET_AI_CONVERSATIONS, currentConvRow, [currentConvId, user.username, convStartedAt || new Date().toISOString(), title, messagesJson, 'active']);
+    } else {
+      // currentConvRow lookup failed earlier — retry the lookup
+      try {
+        const all = await readSheetAsObjects(CONFIG.SHEET_AI_CONVERSATIONS);
+        const saved = all.find(c => c.conversation_id === currentConvId);
+        if (saved?._rowIndex) {
+          currentConvRow = saved._rowIndex;
+          await updateRow(CONFIG.SHEET_AI_CONVERSATIONS, currentConvRow, [currentConvId, user.username, convStartedAt || new Date().toISOString(), title, messagesJson, 'active']);
+        }
+      } catch { /* ok */ }
+    }
+  } catch (err) {
+    console.warn('Randy: failed to save conversation', err);
+  } finally {
+    isSaving = false;
+  }
+}
+
+// ── Window State Management ───────────────────────────────────────
+function setWindowState(state) {
+  windowState = state;
+  updateWindowUI();
+
+  // Save to localStorage
+  try {
+    const win = document.getElementById('randy-window');
+    const stored = { state: state === 'fullscreen' ? 'open' : state };
+    if (win && state === 'open') {
+      stored.left = win.style.left || '';
+      stored.top = win.style.top || '';
+    }
+    localStorage.setItem('pp_randy_window', JSON.stringify(stored));
+  } catch { /* ok */ }
+}
+
+function updateWindowUI() {
+  const widget = document.getElementById('randy-widget');
+  if (!widget) return;
+
+  widget.classList.remove('randy--open', 'randy--fullscreen');
+
+  if (windowState === 'open') {
+    widget.classList.add('randy--open');
+  } else if (windowState === 'fullscreen') {
+    widget.classList.add('randy--open', 'randy--fullscreen');
+  }
+}
+
+// ── Combined UI Update (called by transition()) ───────────────────
+function updateWidgetUI() {
+  const widget = document.getElementById('randy-widget');
+  if (!widget) return;
+
+  // Reset voice state classes
+  widget.classList.remove('randy--listening', 'randy--processing', 'randy--speaking', 'randy--confirming', 'randy--flash');
+
+  // Apply voice state classes (for collapsed avatar animation)
+  switch (currentState) {
+    case STATES.ACTIVE_LISTENING: widget.classList.add('randy--listening'); break;
+    case STATES.PROCESSING: widget.classList.add('randy--processing'); break;
+    case STATES.SPEAKING: widget.classList.add('randy--speaking'); break;
+    case STATES.CONFIRMING: widget.classList.add('randy--confirming'); break;
+  }
+
+  // Apply window state
+  updateWindowUI();
+  updateVoiceButton();
+}
+
+// ── Widget DOM ────────────────────────────────────────────────────
+const MIC_SVG = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>`;
+const SPINNER_SVG = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M12 2a10 10 0 0 1 10 10"/></svg>`;
+const SPEAKER_SVG = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`;
+
+function createWidget() {
+  const root = document.getElementById('randy-root');
+  if (!root) return;
+
+  root.innerHTML = `
+    <div class="randy randy--passive" id="randy-widget">
+      <button class="randy__btn" id="randy-btn" title="Randy Voice Assistant" aria-label="Open Randy assistant">
+        <img src="assets/randy-avatar.png" alt="Randy" class="randy__avatar">
+      </button>
+      <span class="randy__hint">Say "Hey Randy"</span>
+
+      <div class="randy__backdrop" id="randy-backdrop"></div>
+
+      <div class="randy-window" id="randy-window">
+        <div class="randy-resize randy-resize--n" data-dir="n"></div>
+        <div class="randy-resize randy-resize--s" data-dir="s"></div>
+        <div class="randy-resize randy-resize--w" data-dir="w"></div>
+        <div class="randy-resize randy-resize--e" data-dir="e"></div>
+        <div class="randy-resize randy-resize--nw" data-dir="nw"></div>
+        <div class="randy-resize randy-resize--ne" data-dir="ne"></div>
+        <div class="randy-resize randy-resize--sw" data-dir="sw"></div>
+        <div class="randy-resize randy-resize--se" data-dir="se"></div>
+        <div class="randy-window__titlebar" id="randy-titlebar">
+          <img src="assets/randy-avatar.png" alt="" class="randy-window__titlebar-avatar">
+          <span class="randy-window__titlebar-name">Randy</span>
+          <div class="randy-window__controls">
+            <button class="randy-window__ctrl" id="randy-minimize" title="Minimize" aria-label="Minimize">&#8211;</button>
+            <button class="randy-window__ctrl" id="randy-fullscreen-btn" title="Fullscreen" aria-label="Fullscreen">&#9633;</button>
+            <button class="randy-window__ctrl" id="randy-close-window" title="Close" aria-label="Close">&times;</button>
+          </div>
+        </div>
+
+        <div class="randy-window__chat" id="randy-chat"></div>
+
+        <div class="randy-window__bottom">
+          <div class="randy-window__status" id="randy-status" role="status" aria-live="polite">Tap to talk</div>
+          <div class="randy-window__voice-row">
+            <button class="randy-voice-btn randy-voice-btn--paused" id="randy-voice-btn" aria-label="Toggle voice">${MIC_SVG}</button>
+            <button class="randy-edit-btn" id="randy-edit-btn" title="Type a message" aria-label="Type a message">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"></path></svg>
+            </button>
+            <button class="randy-mute-btn" id="randy-mute-btn" title="Mute voice" aria-label="Mute voice">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><line x1="23" y1="9" x2="17" y2="15"></line><line x1="17" y1="9" x2="23" y2="15"></line></svg>
+            </button>
+          </div>
+          <div class="randy-input-row" id="randy-input-row" hidden>
+            <input type="text" class="randy-text-input" id="randy-text-input" placeholder="Type a message..." maxlength="500">
+            <button class="randy-send-btn" id="randy-send-btn" title="Send">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="randy__error" id="randy-error"></div>
+    </div>
+  `;
+
+  // Event listeners — collapsed avatar
+  document.getElementById('randy-btn').addEventListener('click', () => {
+    hideError();
+    if (windowState === 'collapsed') {
+      if (currentState === STATES.OFF) transition(STATES.PASSIVE);
+      setWindowState('open');
+      if (conversationHistory.length === 0) showWelcome();
+      updateVoiceButton();
+    } else {
+      setWindowState('collapsed');
+    }
+  });
+
+  // Window controls
+  document.getElementById('randy-minimize').addEventListener('click', () => {
+    setWindowState('collapsed');
+  });
+  document.getElementById('randy-fullscreen-btn').addEventListener('click', () => {
+    setWindowState(windowState === 'fullscreen' ? 'open' : 'fullscreen');
+  });
+  document.getElementById('randy-close-window').addEventListener('click', () => {
+    saveRandyConversation();
+    if (recognition) { try { recognition.abort(); } catch { /* ok */ } }
+    if (currentElevenLabsHandle) { currentElevenLabsHandle.stop(); currentElevenLabsHandle = null; }
+    if (synth.speaking) synth.cancel();
+    speechChainCancelled = true;
+    if (autoSendTimer) { clearTimeout(autoSendTimer); autoSendTimer = null; }
+    if (abortController) { abortController.abort(); abortController = null; }
+    isRandySpeaking = false;
+    currentSpokenText = '';
+    currentSpeechOnComplete = null;
+    lastSpokenText = '';
+    lastSpeechEndTime = 0;
+    conversationHistory = [];
+    pendingActions = null;
+    confirmAttempts = 0;
+    currentConvId = null;
+    currentConvRow = null;
+    convStartedAt = null;
+    voiceEnabled = false;
+    const chat = document.getElementById('randy-chat');
+    if (chat) chat.innerHTML = '';
+    setWindowState('collapsed');
+    transition(STATES.OFF, true);
+  });
+  document.getElementById('randy-backdrop').addEventListener('click', () => setWindowState('open'));
+
+  // Single voice toggle button
+  document.getElementById('randy-voice-btn').addEventListener('click', handleVoiceBtnClick);
+
+  // Edit/keyboard input toggle
+  const editBtn = document.getElementById('randy-edit-btn');
+  const inputRow = document.getElementById('randy-input-row');
+  const textInput = document.getElementById('randy-text-input');
+  const sendBtn = document.getElementById('randy-send-btn');
+
+  editBtn.addEventListener('click', () => {
+    const isVisible = !inputRow.hidden;
+    inputRow.hidden = isVisible;
+    if (!isVisible) textInput.focus();
+  });
+
+  // Mute toggle
+  const muteBtn = document.getElementById('randy-mute-btn');
+  muteBtn.addEventListener('click', () => {
+    isMuted = !isMuted;
+    muteBtn.classList.toggle('randy-mute-btn--active', isMuted);
+    muteBtn.title = isMuted ? 'Unmute voice' : 'Mute voice';
+    muteBtn.setAttribute('aria-label', isMuted ? 'Unmute voice' : 'Mute voice');
+    // Stop any current speech when muting
+    if (isMuted) {
+      if (currentElevenLabsHandle) { currentElevenLabsHandle.stop(); currentElevenLabsHandle = null; }
+      if (synth.speaking) synth.cancel();
+    }
+    try { localStorage.setItem('pp_randy_muted', isMuted ? '1' : ''); } catch { /* ok */ }
+  });
+
+  function sendTypedMessage() {
+    const text = textInput.value.trim();
+    if (!text || isProcessing) return;
+    textInput.value = '';
+    inputRow.hidden = true;
+    // Strip wake word prefix if present (e.g., "hey Randy, show me Nerdio" → "show me Nerdio")
+    const lower = text.toLowerCase();
+    const wakeMatch = lower.match(WAKE_PATTERN);
+    if (wakeMatch) {
+      const afterWake = text.substring(lower.indexOf('randy') + 5).trim();
+      processUserInput(afterWake.length > 2 ? afterWake : text);
+    } else {
+      processUserInput(text);
+    }
+  }
+
+  textInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); sendTypedMessage(); }
+    if (e.key === 'Escape') { textInput.value = ''; inputRow.hidden = true; }
+  });
+  sendBtn.addEventListener('click', sendTypedMessage);
+
+  // Escape to exit fullscreen
+  if (escapeHandler) document.removeEventListener('keydown', escapeHandler);
+  escapeHandler = (e) => {
+    if (e.key === 'Escape' && windowState === 'fullscreen') setWindowState('open');
+  };
+  document.addEventListener('keydown', escapeHandler);
+
+  initDragging();
+  initResizing();
+}
+
+// ── Single Voice Button Logic ─────────────────────────────────────
+function handleVoiceBtnClick() {
+  switch (currentState) {
+    case STATES.OFF:
+    case STATES.PASSIVE:
+      // Paused → start listening
+      voiceEnabled = true;
+      if (currentState === STATES.OFF) transition(STATES.PASSIVE);
+      transition(STATES.ACTIVE_LISTENING);
+      break;
+    case STATES.ACTIVE_LISTENING:
+      // Clear any pending auto-send
+      if (autoSendTimer) { clearTimeout(autoSendTimer); autoSendTimer = null; }
+      // Listening → send accumulated transcript or pause
+      removeInterimBubble();
+      if (accumulatedTranscript.trim()) {
+        const text = accumulatedTranscript.trim();
+        accumulatedTranscript = '';
+        processUserInput(text);
+      } else {
+        voiceEnabled = false;
+        transition(STATES.PASSIVE, true);
+      }
+      break;
+    case STATES.SPEAKING:
+      // Speaking → interrupt and listen
+      if (currentElevenLabsHandle) { currentElevenLabsHandle.stop(); currentElevenLabsHandle = null; }
+      synth.cancel();
+      speechChainCancelled = true;
+      isRandySpeaking = false;
+      currentSpokenText = '';
+      currentSpeechOnComplete = null;
+      voiceEnabled = true;
+      currentState = STATES.ACTIVE_LISTENING;
+      accumulatedTranscript = '';
+      updateWidgetUI();
+      startRecognition();
+      break;
+    case STATES.PROCESSING:
+      // Processing → do nothing (brief moment)
+      break;
+    case STATES.CONFIRMING:
+      // Confirming → pause
+      voiceEnabled = false;
+      pendingActions = null;
+      if (confirmTimeout) { clearTimeout(confirmTimeout); confirmTimeout = null; }
+      transition(STATES.PASSIVE, true);
+      break;
+  }
+  updateVoiceButton();
+}
+
+function updateVoiceButton() {
+  const btn = document.getElementById('randy-voice-btn');
+  const status = document.getElementById('randy-status');
+  if (!btn || !status) return;
+
+  // Reset classes
+  btn.className = 'randy-voice-btn';
+
+  switch (currentState) {
+    case STATES.OFF:
+    case STATES.PASSIVE:
+      btn.classList.add('randy-voice-btn--paused');
+      btn.innerHTML = MIC_SVG;
+      status.textContent = 'Tap to talk';
+      break;
+    case STATES.ACTIVE_LISTENING:
+      btn.classList.add('randy-voice-btn--listening');
+      btn.innerHTML = MIC_SVG;
+      // Status shows live transcript (updated by updateInterimBubble) or default
+      if (!status.textContent || status.textContent === 'Tap to talk' || status.textContent === 'Thinking...' || status.textContent === 'Randy is speaking...' || status.textContent === 'Listening...') {
+        status.textContent = 'Tap when done';
+      }
+      break;
+    case STATES.PROCESSING:
+      btn.classList.add('randy-voice-btn--processing');
+      btn.innerHTML = SPINNER_SVG;
+      status.textContent = 'Thinking...';
+      break;
+    case STATES.SPEAKING:
+      btn.classList.add('randy-voice-btn--speaking');
+      btn.innerHTML = SPEAKER_SVG;
+      status.textContent = 'Randy is speaking...';
+      break;
+    case STATES.CONFIRMING:
+      btn.classList.add('randy-voice-btn--listening');
+      btn.innerHTML = MIC_SVG;
+      status.textContent = 'Yes or no?';
+      break;
+  }
+}
+
+// ── Dragging ──────────────────────────────────────────────────────
+function initDragging() {
+  const titlebar = document.getElementById('randy-titlebar');
+  const win = document.getElementById('randy-window');
+  if (!titlebar || !win) return;
+
+  // Double-click to toggle fullscreen
+  titlebar.addEventListener('dblclick', () => {
+    setWindowState(windowState === 'fullscreen' ? 'open' : 'fullscreen');
+  });
+
+  titlebar.addEventListener('mousedown', (e) => {
+    if (e.target.closest('.randy-window__ctrl')) return;
+    if (windowState === 'fullscreen') return;
+    if (window.innerWidth <= 768) return; // No drag on mobile
+
+    isDragging = true;
+    const rect = win.getBoundingClientRect();
+    dragOffset.x = e.clientX - rect.left;
+    dragOffset.y = e.clientY - rect.top;
+
+    const widget = document.getElementById('randy-widget');
+    if (widget) widget.classList.add('randy--dragging');
+
+    e.preventDefault();
+  });
+
+  // Clean up old document listeners before adding new ones
+  if (dragMoveHandler) document.removeEventListener('mousemove', dragMoveHandler);
+  if (dragUpHandler) document.removeEventListener('mouseup', dragUpHandler);
+
+  dragMoveHandler = (e) => {
+    if (!isDragging) return;
+    const x = Math.max(0, Math.min(e.clientX - dragOffset.x, window.innerWidth - 320));
+    const y = Math.max(0, Math.min(e.clientY - dragOffset.y, window.innerHeight - 100));
+
+    win.style.position = 'fixed';
+    win.style.left = x + 'px';
+    win.style.top = y + 'px';
+    win.style.bottom = 'auto';
+    win.style.right = 'auto';
+  };
+
+  dragUpHandler = () => {
+    if (!isDragging) return;
+    isDragging = false;
+    const widget = document.getElementById('randy-widget');
+    if (widget) widget.classList.remove('randy--dragging');
+
+    // Save position
+    try {
+      const stored = JSON.parse(localStorage.getItem('pp_randy_window') || '{}');
+      stored.left = win.style.left;
+      stored.top = win.style.top;
+      localStorage.setItem('pp_randy_window', JSON.stringify(stored));
+    } catch { /* ok */ }
+  };
+
+  document.addEventListener('mousemove', dragMoveHandler);
+  document.addEventListener('mouseup', dragUpHandler);
+}
+
+// ── Resize Handles ───────────────────────────────────────────────
+function initResizing() {
+  const win = document.getElementById('randy-window');
+  if (!win) return;
+
+  const MIN_W = 300, MIN_H = 400;
+  let isResizing = false;
+  let startX, startY, startW, startH, startLeft, startTop;
+  let resizeDir = '';
+
+  function onStart(e) {
+    if (windowState === 'fullscreen') return;
+    if (window.innerWidth <= 768) return;
+
+    const handle = e.target.closest('.randy-resize');
+    if (!handle) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+    const pt = e.touches ? e.touches[0] : e;
+
+    // Ensure explicit fixed positioning before resizing
+    const rect = win.getBoundingClientRect();
+    win.style.position = 'fixed';
+    win.style.left = rect.left + 'px';
+    win.style.top = rect.top + 'px';
+    win.style.bottom = 'auto';
+    win.style.right = 'auto';
+    win.style.width = rect.width + 'px';
+    win.style.height = rect.height + 'px';
+
+    startX = pt.clientX;
+    startY = pt.clientY;
+    startW = rect.width;
+    startH = rect.height;
+    startLeft = rect.left;
+    startTop = rect.top;
+    resizeDir = handle.dataset.dir;
+    isResizing = true;
+
+    const widget = document.getElementById('randy-widget');
+    if (widget) widget.classList.add('randy--resizing');
+  }
+
+  function onMove(e) {
+    if (!isResizing) return;
+    e.preventDefault();
+    const pt = e.touches ? e.touches[0] : e;
+    const dx = pt.clientX - startX;
+    const dy = pt.clientY - startY;
+
+    let newW = startW, newH = startH, newLeft = startLeft, newTop = startTop;
+
+    if (resizeDir.includes('e')) newW = startW + dx;
+    if (resizeDir.includes('w')) { newW = startW - dx; newLeft = startLeft + dx; }
+    if (resizeDir.includes('s')) newH = startH + dy;
+    if (resizeDir.includes('n')) { newH = startH - dy; newTop = startTop + dy; }
+
+    // Clamp to constraints
+    newW = Math.max(MIN_W, Math.min(newW, window.innerWidth));
+    newH = Math.max(MIN_H, Math.min(newH, window.innerHeight));
+
+    // Adjust position when clamped on left/top edges
+    if (resizeDir.includes('w')) newLeft = startLeft + startW - newW;
+    if (resizeDir.includes('n')) newTop = startTop + startH - newH;
+
+    // Keep within viewport
+    newLeft = Math.max(0, newLeft);
+    newTop = Math.max(0, newTop);
+
+    win.style.width = newW + 'px';
+    win.style.height = newH + 'px';
+    win.style.left = newLeft + 'px';
+    win.style.top = newTop + 'px';
+  }
+
+  function onEnd() {
+    if (!isResizing) return;
+    isResizing = false;
+
+    const widget = document.getElementById('randy-widget');
+    if (widget) widget.classList.remove('randy--resizing');
+
+    // Persist size and position
+    try {
+      const stored = JSON.parse(localStorage.getItem('pp_randy_window') || '{}');
+      stored.width = win.style.width;
+      stored.height = win.style.height;
+      stored.left = win.style.left;
+      stored.top = win.style.top;
+      localStorage.setItem('pp_randy_window', JSON.stringify(stored));
+    } catch { /* ok */ }
+  }
+
+  win.addEventListener('mousedown', onStart);
+  win.addEventListener('touchstart', onStart, { passive: false });
+  document.addEventListener('mousemove', onMove);
+  document.addEventListener('mouseup', onEnd);
+  document.addEventListener('touchmove', onMove, { passive: false });
+  document.addEventListener('touchend', onEnd);
+}
+
+function flashWidget() {
+  const widget = document.getElementById('randy-widget');
+  if (!widget) return;
+  widget.classList.add('randy--flash');
+  setTimeout(() => widget.classList.remove('randy--flash'), 150);
+}
+
+function showError(msg) {
+  const el = document.getElementById('randy-error');
+  const widget = document.getElementById('randy-widget');
+  if (el) el.textContent = msg;
+  if (widget) widget.classList.add('randy--error');
+  setTimeout(hideError, 5000);
+}
+
+function hideError() {
+  const widget = document.getElementById('randy-widget');
+  if (widget) widget.classList.remove('randy--error');
+}
+
+// ── Initialization ────────────────────────────────────────────────
+export function initRandy() {
+  if (mounted) return;
+  if (!hasVoiceSupport()) return;
+
+  createWidget();
+
+  // Load voices (may be async)
+  selectVoice();
+  if (synth.onvoiceschanged !== undefined) {
+    synth.onvoiceschanged = selectVoice;
+  }
+
+  // Default to PASSIVE (wake-word listening) unless user explicitly turned off
+  const saved = localStorage.getItem(STORAGE_KEY);
+  if (saved !== 'off') {
+    currentState = STATES.PASSIVE;
+    updateWidgetUI();
+    // Try to start mic for wake word — may fail on first visit (no user gesture yet)
+    try { startRecognition(); } catch { /* will retry on first user click */ }
+  }
+
+  // Fallback: if mic didn't start (no user gesture yet), retry on first click
+  const onFirstGesture = () => {
+    document.removeEventListener('click', onFirstGesture, true);
+    if (currentState === STATES.PASSIVE) {
+      startRecognition();
+    }
+  };
+  document.addEventListener('click', onFirstGesture, true);
+
+  // Restore mute state
+  if (localStorage.getItem('pp_randy_muted') === '1') {
+    isMuted = true;
+    const muteBtn = document.getElementById('randy-mute-btn');
+    if (muteBtn) {
+      muteBtn.classList.add('randy-mute-btn--active');
+      muteBtn.title = 'Unmute voice';
+      muteBtn.setAttribute('aria-label', 'Unmute voice');
+    }
+  }
+
+  // Restore window position and size
+  try {
+    const winData = JSON.parse(localStorage.getItem('pp_randy_window') || '{}');
+    const win = document.getElementById('randy-window');
+    if (win && winData.left) {
+      win.style.position = 'fixed';
+      win.style.left = winData.left;
+      win.style.top = winData.top;
+      win.style.bottom = 'auto';
+      win.style.right = 'auto';
+    }
+    if (win && winData.width) {
+      win.style.width = winData.width;
+      win.style.height = winData.height;
+    }
+  } catch { /* ok */ }
+
+  mounted = true;
+}
