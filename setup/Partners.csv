@@ -1,0 +1,8 @@
+partner_id,username,display_name,partner_type,tier,region,created_at,is_admin,password_hash,status
+p_admin001,admin,Portal Admin,,Gold,Global,2026-01-01,TRUE,086635fbac324f4fd646adfbf065623c72536f2d53f61c922d828f5c4e46888b,active
+p_nerdio1,nerdio,Nerdio,Technology,Gold,North America,2026-01-15,FALSE,086635fbac324f4fd646adfbf065623c72536f2d53f61c922d828f5c4e46888b,active
+p_ridgep1,ridgepoint,RidgePoint,MSP/SI,Silver,North America,2026-02-01,FALSE,086635fbac324f4fd646adfbf065623c72536f2d53f61c922d828f5c4e46888b,active
+p_insigh1,insight,Insight,MSP/SI,Gold,North America,2026-02-10,FALSE,086635fbac324f4fd646adfbf065623c72536f2d53f61c922d828f5c4e46888b,active
+p_syscd01,systemcenterdudes,System Center Dudes,Technology,Bronze,EMEA,2026-02-20,FALSE,086635fbac324f4fd646adfbf065623c72536f2d53f61c922d828f5c4e46888b,active
+p_gitrub1,gitrubix,GitRubix,Technology,Silver,APAC,2026-03-01,FALSE,086635fbac324f4fd646adfbf065623c72536f2d53f61c922d828f5c4e46888b,active
+p_qualc01,qualcomm,Qualcomm,Technology,Gold,North America,2026-03-10,FALSE,086635fbac324f4fd646adfbf065623c72536f2d53f61c922d828f5c4e46888b,active
