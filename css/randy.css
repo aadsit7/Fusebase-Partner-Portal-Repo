@@ -1,0 +1,310 @@
+/* ============================================
+   Randy Voice Assistant — Widget Styles
+   Premium, subtle design with avatar image
+   ============================================ */
+
+/* ── Container ─────────────────────────────────────────────────── */
+.randy {
+  position: fixed;
+  bottom: 20px;
+  right: 20px;
+  z-index: 1000;
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+}
+
+/* ── Avatar Image (shared between button and pill) ─────────────── */
+.randy__avatar {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  object-fit: cover;
+  object-position: top center;
+  display: block;
+  pointer-events: none;
+}
+
+.randy__avatar--sm {
+  width: 28px;
+  height: 28px;
+}
+
+/* ── OFF State — Small Circular Button ─────────────────────────── */
+.randy__btn {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  border: 2px solid #0000CC;
+  background: #fff;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  overflow: hidden;
+  box-shadow: var(--shadow-card, 0 1px 3px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.06));
+  transition: box-shadow 200ms ease-out, border-color 200ms ease-out, transform 200ms ease-out;
+}
+
+.randy__btn:hover {
+  box-shadow: var(--shadow-card-hover, 0 4px 12px rgba(0, 0, 0, 0.1));
+}
+
+.randy__btn:active {
+  transform: scale(0.96);
+}
+
+/* ── Hint Label ────────────────────────────────────────────────── */
+.randy__hint {
+  display: none;
+  position: absolute;
+  bottom: -20px;
+  left: 50%;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  font-size: 10px;
+  color: var(--color-text-muted, #8888AA);
+  pointer-events: none;
+}
+
+.randy--passive .randy__hint {
+  display: block;
+}
+
+/* ── PASSIVE State — Subtle Blue Glow ──────────────────────────── */
+.randy--passive .randy__btn {
+  animation: randyPulse 3s infinite ease-in-out;
+}
+
+@keyframes randyPulse {
+  0%, 100% { box-shadow: var(--shadow-card, 0 1px 3px rgba(0, 0, 0, 0.08)); }
+  50% { box-shadow: 0 0 0 4px rgba(0, 0, 204, 0.15), var(--shadow-card, 0 1px 3px rgba(0, 0, 0, 0.08)); }
+}
+
+/* ── ACTIVE_LISTENING — Red Border + Glow ──────────────────────── */
+.randy--listening .randy__btn {
+  border-color: #dc2626;
+  animation: randyListenPulse 3s infinite ease-in-out;
+}
+
+.randy--listening .randy__avatar--sm {
+  border-color: #dc2626;
+}
+
+@keyframes randyListenPulse {
+  0%, 100% { box-shadow: var(--shadow-card, 0 1px 3px rgba(0, 0, 0, 0.08)); }
+  50% { box-shadow: 0 0 0 4px rgba(220, 38, 38, 0.15), var(--shadow-card, 0 1px 3px rgba(0, 0, 0, 0.08)); }
+}
+
+/* ── PROCESSING — Spinner Overlay ──────────────────────────────── */
+.randy--processing .randy__btn::after {
+  content: '';
+  position: absolute;
+  bottom: -2px;
+  right: -2px;
+  width: 14px;
+  height: 14px;
+  border: 2px solid transparent;
+  border-top-color: #0000CC;
+  border-radius: 50%;
+  background: #fff;
+  animation: randySpin 0.7s infinite linear;
+}
+
+.randy__btn {
+  position: relative;
+}
+
+@keyframes randySpin {
+  to { transform: rotate(360deg); }
+}
+
+/* ── SPEAKING — Green Border + Scale Pulse ─────────────────────── */
+.randy--speaking .randy__btn {
+  border-color: #0F7A3F;
+  animation: randySpeakPulse 500ms infinite ease-in-out;
+}
+
+.randy--speaking .randy__avatar--sm {
+  border-color: #0F7A3F;
+}
+
+@keyframes randySpeakPulse {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.03); }
+}
+
+/* ── CONFIRMING — Amber Border ─────────────────────────────────── */
+.randy--confirming .randy__btn {
+  border-color: #CC8800;
+}
+
+.randy--confirming .randy__avatar--sm {
+  border-color: #CC8800;
+}
+
+.randy--confirming .randy__pill {
+  border-color: #CC8800;
+}
+
+/* ── ACTIVE States — Expanded Pill ─────────────────────────────── */
+.randy__pill {
+  display: none;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  width: 240px;
+  padding: 0 8px 0 6px;
+  border-radius: 20px;
+  background: #fff;
+  color: var(--color-text-primary, #1A1A2E);
+  border: 1px solid var(--color-border, #E0E0E0);
+  box-shadow: var(--shadow-md, 0 4px 6px -1px rgba(0, 0, 0, 0.07), 0 2px 4px -1px rgba(0, 0, 0, 0.04));
+  overflow: hidden;
+  transition: width 200ms ease-out, opacity 200ms ease-out;
+  cursor: pointer;
+}
+
+.randy--active .randy__btn {
+  display: none;
+}
+
+.randy--active .randy__hint {
+  display: none;
+}
+
+.randy--active .randy__pill {
+  display: flex;
+}
+
+/* Pill avatar border reflects state */
+.randy__pill .randy__avatar--sm {
+  flex-shrink: 0;
+  border: 2px solid #0000CC;
+  background: #fff;
+  transition: border-color 200ms ease-out;
+}
+
+/* ── Pill Label ────────────────────────────────────────────────── */
+.randy__label {
+  flex: 1;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--color-text-primary, #1A1A2E);
+}
+
+/* ── Pill Spinner (processing state inside pill) ───────────────── */
+.randy__spinner {
+  display: none;
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--color-border, #E0E0E0);
+  border-top-color: #0000CC;
+  border-radius: 50%;
+  animation: randySpin 0.7s infinite linear;
+  flex-shrink: 0;
+}
+
+.randy--processing .randy__spinner {
+  display: block;
+}
+
+/* ── Close Button ──────────────────────────────────────────────── */
+.randy__close {
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: none;
+  background: transparent;
+  color: var(--color-text-muted, #8888AA);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0;
+  transition: color 200ms ease-out, background 200ms ease-out;
+}
+
+.randy__close:hover {
+  color: var(--color-text-primary, #1A1A2E);
+  background: rgba(0, 0, 0, 0.05);
+}
+
+/* ── Listening state in pill — red glow on avatar ──────────────── */
+.randy--listening .randy__pill .randy__avatar--sm {
+  border-color: #dc2626;
+}
+
+/* ── Speaking state in pill — green border + subtle pulse ──────── */
+.randy--speaking .randy__pill .randy__avatar--sm {
+  border-color: #0F7A3F;
+  animation: randySpeakPulse 500ms infinite ease-in-out;
+}
+
+/* ── Confirming state in pill — amber ──────────────────────────── */
+.randy--confirming .randy__pill .randy__avatar--sm {
+  border-color: #CC8800;
+}
+
+/* ── Wake Flash ────────────────────────────────────────────────── */
+.randy--flash .randy__btn {
+  border-color: #fff !important;
+  box-shadow: 0 0 0 6px rgba(0, 0, 204, 0.2) !important;
+  transition: none;
+}
+
+/* ── Error Message Overlay ─────────────────────────────────────── */
+.randy__error {
+  display: none;
+  position: absolute;
+  bottom: 48px;
+  right: 0;
+  background: var(--color-surface, #fff);
+  color: var(--color-text-primary, #1A1A2E);
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 11px;
+  box-shadow: var(--shadow-md, 0 4px 6px rgba(0, 0, 0, 0.07));
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.randy--error .randy__error {
+  display: block;
+}
+
+/* ── "via Randy" Chat Badge ────────────────────────────────────── */
+.chat-message--randy .chat-avatar {
+  background: #0000CC;
+  color: #fff;
+}
+
+.chat-message--randy .chat-bubble::after {
+  content: 'via Randy';
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(0, 0, 204, 0.08);
+  color: #0000CC;
+  font-size: 10px;
+  font-weight: 600;
+  vertical-align: middle;
+}
+
+/* ── Responsive ────────────────────────────────────────────────── */
+@media (max-width: 768px) {
+  .randy {
+    bottom: 16px;
+    right: 16px;
+  }
+
+  .randy__pill {
+    width: calc(100vw - 40px);
+  }
+}
